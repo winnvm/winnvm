@@ -18,13 +18,14 @@ namespace WinNvm
     internal static class NvmUtils
     {
         private static readonly HttpClient HttpClient = CreateHttpClient();
+        private static readonly TimeSpan RegexMatchTimeout = TimeSpan.FromSeconds(1);
         private static readonly JsonSerializerOptions JsonOptions = new()
         {
             PropertyNameCaseInsensitive = true
         };
 
         // Regex to match version folder names like "v14.17.0" or "v20.0.0-rc.1"
-        private static readonly Regex VersionFolderRegex = new(@"^v(\d+)\.(\d+)\.(\d+)(?:-(\S+))?$", RegexOptions.Compiled);
+        private static readonly Regex VersionFolderRegex = new(@"^v(\d+)\.(\d+)\.(\d+)(?:-(\S+))?$", RegexOptions.Compiled, RegexMatchTimeout);
 
         private static HttpClient CreateHttpClient()
         {
@@ -403,7 +404,7 @@ namespace WinNvm
                 throw new WinNvmException($"Checksum entry for '{expectedArchiveName}' was not found in SHASUMS256.txt.");
             }
 
-            var shaInfo = Regex.Split(theLine.Trim(), @"\s+")[0];
+            var shaInfo = Regex.Split(theLine.Trim(), @"\s+", RegexOptions.None, RegexMatchTimeout)[0];
             var urlToDownload = GetDownloadUrl(nodeMirror, verToInstall);
             var fileNameForSaving = GetSavePath(verToInstall);
 
