@@ -1,6 +1,3 @@
-using System;
-using System.Threading.Tasks;
-
 namespace WinNvm
 {
     internal static class Program
