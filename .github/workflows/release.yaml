@@ -41,8 +41,89 @@ jobs:
               $msiVersion = "2.0.0.0"
           }
           $root = (Get-Location).Path
-          dotnet build installer/WinNvm.Installer.wixproj -c Release -p:InstallerPlatform=x64 -p:Version=$msiVersion -p:PublishDir="$root\publish\win-x64" -o ./installer-out/win-x64
-          dotnet build installer/WinNvm.Installer.wixproj -c Release -p:InstallerPlatform=arm64 -p:Version=$msiVersion -p:PublishDir="$root\publish\win-arm64" -o ./installer-out/win-arm64
+          dotnet build installer/WinNvm.Installer.wixproj -c Release --no-incremental -p:InstallerPlatform=x64 -p:Version=$msiVersion -p:PublishDir="$root\publish\win-x64" -o ./installer-out/win-x64
+          dotnet build installer/WinNvm.Installer.wixproj -c Release --no-incremental -p:InstallerPlatform=arm64 -p:Version=$msiVersion -p:PublishDir="$root\publish\win-arm64" -o ./installer-out/win-arm64
+
+      - name: Verify MSI Installers
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $x64Msi = (Resolve-Path "./installer-out/win-x64/WinNvm.msi").Path
+          $arm64Msi = (Resolve-Path "./installer-out/win-arm64/WinNvm.msi").Path
+
+          $x64MsiHash = (Get-FileHash $x64Msi -Algorithm SHA256).Hash
+          $arm64MsiHash = (Get-FileHash $arm64Msi -Algorithm SHA256).Hash
+          Write-Host "x64 MSI SHA256:   $x64MsiHash"
+          Write-Host "arm64 MSI SHA256: $arm64MsiHash"
+
+          if ($x64MsiHash -eq $arm64MsiHash) {
+              throw "x64 and arm64 MSIs have identical SHA-256 hashes ($x64MsiHash)!"
+          }
+
+          $targets = @(
+              @{ Arch = "x64";   Msi = $x64Msi;   ExpectedExe = (Resolve-Path "./publish/win-x64/WinNvm.exe").Path;   ExpectedMsiArch = "x64";   ExpectedPeMachine = 0x8664 },
+              @{ Arch = "arm64"; Msi = $arm64Msi; ExpectedExe = (Resolve-Path "./publish/win-arm64/WinNvm.exe").Path; ExpectedMsiArch = "Arm64"; ExpectedPeMachine = 0xAA64 }
+          )
+
+          $installer = New-Object -ComObject WindowsInstaller.Installer
+          try {
+              foreach ($t in $targets) {
+                  $db = $installer.OpenDatabase($t.Msi, 0)
+                  try {
+                      $summary = $db.SummaryInformation(0)
+                      $template = $summary.Property(7)
+                      Write-Host "$($t.Arch) MSI Template property: $template"
+                      if ($template -notlike "$($t.ExpectedMsiArch);*") {
+                          throw "$($t.Arch) MSI SummaryInformation Template '$template' does not start with '$($t.ExpectedMsiArch);'"
+                      }
+                  } finally {
+                      if ($summary) { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($summary) }
+                      if ($db) { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($db) }
+                  }
+              }
+          } finally {
+              [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($installer)
+              [GC]::Collect()
+              [GC]::WaitForPendingFinalizers()
+          }
+
+          foreach ($t in $targets) {
+              $extractDir = Join-Path $env:TEMP "verify-msi-$($t.Arch)"
+              if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+              New-Item -ItemType Directory -Path $extractDir | Out-Null
+
+              $proc = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/a", "`"$($t.Msi)`"", "/qn", "TARGETDIR=`"$extractDir`"") -Wait -PassThru -NoNewWindow
+              if ($proc.ExitCode -ne 0) {
+                  throw "msiexec /a failed for $($t.Arch) MSI with exit code $($proc.ExitCode)"
+              }
+
+              $extractedExe = Get-ChildItem -Path $extractDir -Filter "WinNvm.exe" -Recurse | Select-Object -First 1
+              if (-not $extractedExe) {
+                  throw "WinNvm.exe not found inside $($t.Arch) MSI!"
+              }
+
+              $actualHash = (Get-FileHash $extractedExe.FullName -Algorithm SHA256).Hash
+              $expectedHash = (Get-FileHash $t.ExpectedExe -Algorithm SHA256).Hash
+              Write-Host "$($t.Arch) MSI WinNvm.exe SHA256: $actualHash (expected: $expectedHash)"
+              if ($actualHash -ne $expectedHash) {
+                  throw "$($t.Arch) MSI contains WinNvm.exe with hash $actualHash, expected $expectedHash"
+              }
+
+              $bytes = [System.IO.File]::ReadAllBytes($extractedExe.FullName)
+              $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+              $peSig = [BitConverter]::ToUInt32($bytes, $peOffset)
+              if ($peSig -ne 0x00004550) {
+                  throw "Extracted $($t.Arch) WinNvm.exe is not a valid PE binary"
+              }
+              $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+              Write-Host ("$($t.Arch) MSI WinNvm.exe PE Machine: 0x{0:X4}" -f $machine)
+              if ($machine -ne $t.ExpectedPeMachine) {
+                  throw ("$($t.Arch) MSI WinNvm.exe has PE Machine 0x{0:X4}, expected 0x{1:X4}" -f $machine, $t.ExpectedPeMachine)
+              }
+
+              Remove-Item -Recurse -Force $extractDir
+          }
 
       - name: Package Release Assets
         shell: powershell
